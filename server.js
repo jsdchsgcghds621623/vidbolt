@@ -41,8 +41,6 @@ const ADMIN_TOKEN                = process.env.ADMIN_TOKEN || '';
 const VIDBOLT_BASE              = (process.env.VIDBOLT_BASE || 'https://vidbolt.st').replace(/\/+$/, '');
 const VIDBOLT_TIMEOUT           = Number(process.env.VIDBOLT_TIMEOUT) || 15_000;
 const VIDBOLT_HEVC              = (process.env.VIDBOLT_HEVC === '1') ? '1' : '0';
-// Chrome 158 matches the current vidbolt.st front-end fingerprint. Bumping this
-// from 157 → 158 reduces the chance of being flagged as a bot.
 const VIDBOLT_UA                = process.env.VIDBOLT_UA ||
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
 const VIDBOLT_SEC_CH_UA         = process.env.VIDBOLT_SEC_CH_UA ||
@@ -50,8 +48,9 @@ const VIDBOLT_SEC_CH_UA         = process.env.VIDBOLT_SEC_CH_UA ||
 
 // ─── vidbolt.st X-VB-Token config ─────────────────────────
 // The site requires an `x-vb-token` header on /api/resolve calls. The token
-// is embedded in the content page's HTML as `window.__vbTok = "…"`. We fetch
-// the content page, extract it, and cache it per content key.
+// is embedded in the EMBED page HTML as `window.__vbTok = "…"` (not on the
+// browse page at /movie/… or /tv/… which returns 404). We fetch the embed page,
+// extract it, and cache it per content key.
 const VIDBOLT_TOKEN_TTL_MS            = Number(process.env.VIDBOLT_TOKEN_TTL_MS)            || 10 * 60_000;
 const VIDBOLT_TOKEN_CACHE_MAX         = Number(process.env.VIDBOLT_TOKEN_CACHE_MAX)         || 500;
 const VIDBOLT_TOKEN_RETRY_ON_403      = process.env.VIDBOLT_TOKEN_RETRY_ON_403 !== 'false';
@@ -197,7 +196,7 @@ function banner() {
     '',
     `${C.cyan}  ╭─────────────────────────────────────────────────────────────╮${C.reset}`,
     `${C.cyan}  │${C.reset}  ${C.bold}🎬  filmu.in stream proxy${C.reset}                                  ${C.cyan}│${C.reset}`,
-    `${C.cyan}  │${C.reset}  ${C.gray}v4.1 · vidbolt.st · orion-aware refresh · token-auth${C.reset}   ${C.cyan}│${C.reset}`,
+    `${C.cyan}  │${C.reset}  ${C.gray}v4.2 · vidbolt.st · orion-aware · embed-first token${C.reset}     ${C.cyan}│${C.reset}`,
     `${C.cyan}  ╰─────────────────────────────────────────────────────────────╯${C.reset}`,
     '',
   ];
@@ -862,9 +861,10 @@ function singleFlight(key, fn) {
 //  VIDBOLT.ST X-VB-TOKEN MANAGER
 //
 //  vidbolt.st requires an `x-vb-token` header on /api/resolve calls.
-//  The token is embedded in the content page HTML as `window.__vbTok`.
-//  We fetch the content page, extract the token with a regex, cache it
-//  per content key for VIDBOLT_TOKEN_TTL_MS, and refresh on 403.
+//  The token is embedded in the EMBED page HTML as `window.__vbTok`
+//  (the browse pages /movie/… and /tv/… return 404). We try embed
+//  paths first, then fall back to browse paths, extract the token
+//  with a regex, and cache it per content key.
 // ═══════════════════════════════════════════════════════════════
 const tokenState = {
   cacheHits: 0,
@@ -882,13 +882,12 @@ const tokenCache    = new Map();  // contentKey -> { token, fetchedAt }
 const tokenInflight = new Map();  // contentKey -> Promise<token|null>
 let _lastTokenFetchAt = 0;
 
-// Limit concurrent page fetches (protects vidbolt.st and our own sockets)
 const tokenFetchSem = new Semaphore(
   Math.max(1, Math.min(VIDBOLT_TOKEN_FETCH_CONCURRENCY, CAPTURE_CONCURRENCY)),
   EFFECTIVE_QUEUE_TIMEOUT
 );
 
-// Patterns tried in order against the content page HTML.
+// Patterns tried in order against the embed page HTML.
 // The first one matches the actual player bundle (`window.__vbTok = "..."`).
 const TOKEN_PATTERNS = [
   /__vbTok\s*=\s*["']([^"']{16,})["']/,
@@ -902,94 +901,124 @@ function tokenCacheKey(mediaType, tmdb, s, e) {
   return `${mediaType}|${tmdb}|${s}|${e}`;
 }
 
-function tokenPageUrl(mediaType, tmdb, s, e) {
-  return mediaType === 'tv'
-    ? `${VIDBOLT_BASE}/tv/${tmdb}/${s}/${e}`
-    : `${VIDBOLT_BASE}/movie/${tmdb}`;
+// The token is injected into the EMBED page, not the browse page.
+// We try several candidate paths until one returns 200 + a token.
+function tokenPageCandidates(mediaType, tmdb, s, e) {
+  if (mediaType === 'tv') {
+    return [
+      `${VIDBOLT_BASE}/embed/tv/${tmdb}/${s}/${e}`,
+      `${VIDBOLT_BASE}/embed/tv/${tmdb}/${s}/${e}/`,
+      `${VIDBOLT_BASE}/tv/${tmdb}/${s}/${e}`,
+      `${VIDBOLT_BASE}/tv/${tmdb}/${s}/${e}/`,
+    ];
+  }
+  return [
+    `${VIDBOLT_BASE}/embed/movie/${tmdb}`,
+    `${VIDBOLT_BASE}/embed/movie/${tmdb}/`,
+    `${VIDBOLT_BASE}/movie/${tmdb}`,
+    `${VIDBOLT_BASE}/movie/${tmdb}/`,
+  ];
 }
 
 async function fetchTokenFromPage(mediaType, tmdb, s, e) {
   const release = await tokenFetchSem.acquire();
   try {
-    // Light global rate-limit so bursts of unique contents don't hammer the site.
+    // Rate limit between page fetches
     const sinceLast = Date.now() - _lastTokenFetchAt;
     if (sinceLast < VIDBOLT_TOKEN_FETCH_MIN_MS) {
       await new Promise(r => setTimeout(r, VIDBOLT_TOKEN_FETCH_MIN_MS - sinceLast));
     }
     _lastTokenFetchAt = Date.now();
 
-    const pageUrl = tokenPageUrl(mediaType, tmdb, s, e);
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), VIDBOLT_TIMEOUT);
+    const candidates = tokenPageCandidates(mediaType, tmdb, s, e);
 
-    try {
-      const res = await fetch(pageUrl, {
-        headers: {
-          accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'accept-language': 'en-US,en;q=0.9',
-          'user-agent': VIDBOLT_UA,
-          'sec-ch-ua': VIDBOLT_SEC_CH_UA,
-          'sec-ch-ua-mobile': '?0',
-          'sec-ch-ua-platform': '"Windows"',
-          'sec-fetch-dest': 'document',
-          'sec-fetch-mode': 'navigate',
-          'sec-fetch-site': 'same-origin',
-          'upgrade-insecure-requests': '1',
-        },
-        redirect: 'follow',
-        signal: ctrl.signal,
-      });
+    for (const pageUrl of candidates) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), VIDBOLT_TIMEOUT);
 
-      if (!res.ok) {
-        tokenState.fetchesFailed++;
-        tokenState.lastFetchError = `page_http_${res.status}`;
-        tokenState.lastFetchAt = new Date();
-        if (res.status === 429) {
-          const ra = parseRetryAfter(res.headers.get('retry-after'));
-          noteUpstream429(ra);
-        }
-        log('warn', 'token', 'page non-ok', { status: res.status, url: pageUrl });
-        return null;
-      }
+      try {
+        const res = await fetch(pageUrl, {
+          headers: {
+            accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'accept-language': 'en-US,en;q=0.9',
+            'user-agent': VIDBOLT_UA,
+            'sec-ch-ua': VIDBOLT_SEC_CH_UA,
+            'sec-ch-ua-mobile': '?0',
+            'sec-ch-ua-platform': '"Windows"',
+            'sec-fetch-dest': 'document',
+            'sec-fetch-mode': 'navigate',
+            'sec-fetch-site': 'same-origin',
+            'upgrade-insecure-requests': '1',
+          },
+          redirect: 'follow',
+          signal: ctrl.signal,
+        });
 
-      const html = await res.text();
-
-      for (const re of TOKEN_PATTERNS) {
-        const m = html.match(re);
-        if (m && m[1]) {
-          tokenState.fetchesOk++;
+        if (!res.ok) {
+          if (res.status === 404) {
+            log('debug', 'token', 'candidate 404 — trying next', { url: pageUrl });
+            continue;
+          }
+          tokenState.fetchesFailed++;
+          tokenState.lastFetchError = `page_http_${res.status}`;
           tokenState.lastFetchAt = new Date();
-          log('ok', 'token', 'acquired', {
-            url: pageUrl,
-            prefix: m[1].slice(0, 20) + '…',
-            len: m[1].length,
-          });
-          return m[1];
+          if (res.status === 429) {
+            const ra = parseRetryAfter(res.headers.get('retry-after'));
+            noteUpstream429(ra);
+          }
+          log('warn', 'token', 'page non-ok', { status: res.status, url: pageUrl });
+          return null;
         }
+
+        const html = await res.text();
+
+        for (const re of TOKEN_PATTERNS) {
+          const m = html.match(re);
+          if (m && m[1]) {
+            tokenState.fetchesOk++;
+            tokenState.lastFetchAt = new Date();
+            tokenState.lastFetchError = null;
+            log('ok', 'token', 'acquired', {
+              url: pageUrl,
+              prefix: m[1].slice(0, 20) + '…',
+              len: m[1].length,
+            });
+            return m[1];
+          }
+        }
+
+        // 200 but no token found
+        tokenState.fetchesFailed++;
+        tokenState.lastFetchError = 'token_not_in_html';
+        tokenState.lastFetchAt = new Date();
+
+        const idx = html.search(/__vbTok|vbTok|x-vb-token/i);
+        log('warn', 'token', 'not found in page HTML', {
+          url: pageUrl,
+          htmlLen: html.length,
+          hint: idx >= 0 ? html.slice(Math.max(0, idx - 60), idx + 180) : 'no marker in html',
+          cloudflare: /cloudflare|challenge-platform|cf-challenge/i.test(html),
+        });
+        return null;
+
+      } catch (err) {
+        log('debug', 'token', 'candidate fetch error', { url: pageUrl, err: err.message });
+        continue;
+      } finally {
+        clearTimeout(timer);
       }
-
-      // Failure — log context so the admin can debug
-      tokenState.fetchesFailed++;
-      tokenState.lastFetchError = 'token_not_in_html';
-      tokenState.lastFetchAt = new Date();
-
-      const idx = html.search(/__vbTok|vbTok|x-vb-token/i);
-      log('warn', 'token', 'not found in page HTML', {
-        url: pageUrl,
-        htmlLen: html.length,
-        hint: idx >= 0 ? html.slice(Math.max(0, idx - 60), idx + 180) : 'no marker in html',
-        cloudflare: /cloudflare|challenge-platform|cf-challenge/i.test(html),
-      });
-      return null;
-    } catch (err) {
-      tokenState.fetchesFailed++;
-      tokenState.lastFetchError = err.message;
-      tokenState.lastFetchAt = new Date();
-      log('warn', 'token', 'fetch error', { err: err.message, url: pageUrl });
-      return null;
-    } finally {
-      clearTimeout(timer);
     }
+
+    // All candidates failed
+    tokenState.fetchesFailed++;
+    tokenState.lastFetchError = 'all_page_candidates_failed';
+    tokenState.lastFetchAt = new Date();
+    log('warn', 'token', 'all page candidates failed', {
+      key: `${mediaType}|${tmdb}|${s}|${e}`,
+      tried: candidates.length,
+    });
+    return null;
+
   } finally {
     release();
   }
@@ -1176,9 +1205,6 @@ async function fetchFromVidbolt(mediaType, tmdb, s, e, budgetMs, isRetry = false
   }
 }
 
-// Whittle to { server, sources:[{url,quality}], thumbnails, resolvedAt }
-// NOTE: `thumbnails` is kept as the ORIGINAL upstream URL in storage.
-//       It is rewritten to a signed proxy URL only at response-build time.
 function normalizeVidbolt(json) {
   if (!json || typeof json !== 'object') return null;
   const stream = json.stream || json;
